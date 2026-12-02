@@ -1,0 +1,56 @@
+# SecureCMS の公開依頼のためのビルド（ステップ0の確かめ用の例）。
+# push（main）と workflow_dispatch（SecureCMS が起動する）で、サイトをビルドし、成果物 securecms-site を上げる。
+name: securecms-build
+run-name: "securecms build ${{ inputs.source_sha || github.sha }} (content ${{ inputs.content_revision || 'push' }})"
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: ビルドするソースのコミット（40桁の SHA）
+        required: true
+        type: string
+      content_revision:
+        description: SecureCMS のコンテンツのリビジョン
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 入力を確かめる
+        env:
+          # 入力は run に直接埋めず、環境変数で受ける（スクリプトの注入を防ぐ）
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_CONTENT_REVISION: ${{ inputs.content_revision }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          source_sha="${INPUT_SOURCE_SHA:-$PUSH_SHA}"
+          content_revision="${INPUT_CONTENT_REVISION:-0}"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha が40桁の16進ではありません"; exit 1; }
+          [[ "$content_revision" =~ ^[0-9]+$ ]] || { echo "content_revision が数字ではありません"; exit 1; }
+          echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
+          echo "CONTENT_REVISION=$content_revision" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: ビルド
+        run: |
+          mkdir -p dist
+          cp index.html dist/
+          printf '{"source_sha":"%s","content_revision":%s}\n' "$SOURCE_SHA" "$CONTENT_REVISION" > dist/securecms-build.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: securecms-site
+          path: dist/
+          retention-days: 7
