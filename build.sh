@@ -22,10 +22,11 @@ if jq -e '[.contents[].title] | any(contains("[ビルド失敗の確認]"))' "$t
 fi
 
 mkdir -p "$SITE_OUT/news"
-cp index.html "$SITE_OUT/"
+cp index.html style.css "$SITE_OUT/"
+# CSS は別のファイルにする。SecureCMS はサイトに style-src 'self' の CSP を付けるので、ページの中の <style> は効かない。
 page() { # $1: タイトル、標準入力: 本文の HTML
   printf '<!doctype html>\n<html lang="ja">\n<head><meta charset="utf-8"><title>%s</title>\n' "$1"
-  printf '<style>body{font-family:sans-serif;max-width:720px;margin:40px auto;line-height:1.7}li{margin:.4em 0}time{color:#666;margin-right:1em}</style></head>\n<body>\n'
+  printf '<link rel="stylesheet" href="/style.css"></head>\n<body>\n'
   cat
   printf '</body>\n</html>\n'
 }
