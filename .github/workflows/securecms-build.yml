@@ -1,11 +1,21 @@
-# SecureCMS の公開依頼のためのビルド（ステップ0の確かめ用の例）。
-# push（main）と workflow_dispatch（SecureCMS が起動する）で、サイトをビルドし、成果物 securecms-site を上げる。
+# SecureCMS の docs/examples/securecms-build.yml を元にし、SITE_BUILD を ./build.sh にしたもの。
+# サイトの公開のビルド（SecureCMS が workflow_dispatch で起動する。公開依頼と、コンテンツの公開による自動の公開）。
+# README の「公開のビルドのワークフロー」を参照。名前（入力、成果物、securecms-build.json のキー、引き換えの口）は
+# cmd/securecmsd/preview_example_test.go が SecureCMS の実装と突き合わせる。
+#
+# サイトのビルドのコマンド（下の SITE_BUILD）は、プレビューのビルドと同じものを使う（決まりは
+# securecms-preview.yml の先頭を参照。公開のビルドでは $SECURECMS_CHANGE は空）。
+#
+# 自動の公開は、次をすべて満たす実行の出力だけを承認なしに公開する。満たさなければ、承認待ちの公開依頼にする。
+# - ワークフローのあるコミット（ブランチの HEAD）の .github が、いま公開しているソースの .github と同じ
+# - ランナーが GitHub-hosted で、再実行していない
+# - しくみのファイル（js、css、svg など）が、いま公開しているものと同じ
+# そのため、ビルドに vars.* と environment の設定を使わない（承認を通らずに変えられるため。SECURECMS_URL だけは、
+# 読む先の URL なので使う）。uses: の action は SHA で固定し、パッケージはロックファイルで固定する。
 name: securecms-build
-run-name: "securecms build ${{ inputs.source_sha || github.sha }} (content ${{ inputs.content_revision || 'push' }})"
+run-name: "SecureCMS build ${{ inputs.source_sha }} (content ${{ inputs.content_revision }})"
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -13,44 +23,77 @@ on:
         required: true
         type: string
       content_revision:
-        description: SecureCMS のコンテンツのリビジョン
+        description: 起動したときの公開のリビジョン（参考。実際に読んだ値は securecms-build.json に書く）
+        required: true
+        type: string
+      exchange_code:
+        description: 引き換えコード（ここでは使わず、イベントのファイルから読む）
         required: true
         type: string
 
 permissions:
   contents: read
 
+# プレビューのビルドとは別の group にする。公開のビルドは打ち切らない（打ち切った実行は失敗になり、SecureCMS は
+# 次のリビジョンでまた起動する）。
+concurrency:
+  group: securecms-build
+  cancel-in-progress: false
+
+env:
+  SECURECMS_URL: ${{ vars.SECURECMS_URL }}
+  SITE_BUILD: ./build.sh
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: 入力を確かめる
-        env:
-          # 入力は run に直接埋めず、環境変数で受ける（スクリプトの注入を防ぐ）
-          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
-          INPUT_CONTENT_REVISION: ${{ inputs.content_revision }}
-          PUSH_SHA: ${{ github.sha }}
+      # 最初のステップで引き換える（引き換えコードの期限は20分）。トークンは env や $GITHUB_ENV や $GITHUB_OUTPUT に
+      # 入れず、ファイルで後のステップに渡す。
+      - name: 引き換えコードをトークンに引き換える
+        shell: bash
         run: |
-          source_sha="${INPUT_SOURCE_SHA:-$PUSH_SHA}"
-          content_revision="${INPUT_CONTENT_REVISION:-0}"
-          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha が40桁の16進ではありません"; exit 1; }
-          [[ "$content_revision" =~ ^[0-9]+$ ]] || { echo "content_revision が数字ではありません"; exit 1; }
-          echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
-          echo "CONTENT_REVISION=$content_revision" >> "$GITHUB_ENV"
+          set -euo pipefail
+          code=$(jq -r '.inputs.exchange_code' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::$code"
+          body=$(jq -n --arg code "$code" --argjson run "$GITHUB_RUN_ID" '{code: $code, run_id: $run}')
+          for i in $(seq 1 12); do
+            status=$(curl -sS -o "$RUNNER_TEMP/exchange.json" -w '%{http_code}' -X POST \
+              -H 'Content-Type: application/json' --data "$body" "$SECURECMS_URL/api/preview/token")
+            [ "$status" = 200 ] && break
+            # 503 は、SecureCMS がまだ実行の id を結び付けていないとき。少し待ってやり直す。
+            [ "$status" = 503 ] || { echo "引き換えに失敗しました（HTTP $status）"; exit 1; }
+            sleep 5
+          done
+          [ "$status" = 200 ] || { echo "引き換えの準備ができませんでした"; exit 1; }
+          token=$(jq -r '.token' "$RUNNER_TEMP/exchange.json")
+          echo "::add-mask::$token"
+          umask 077
+          printf '%s' "$token" > "$RUNNER_TEMP/securecms-token"
+          rm -f "$RUNNER_TEMP/exchange.json"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SOURCE_SHA }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
       - name: ビルド
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          mkdir -p dist
-          cp index.html dist/
-          printf '{"source_sha":"%s","content_revision":%s}\n' "$SOURCE_SHA" "$CONTENT_REVISION" > dist/securecms-build.json
+          set -euo pipefail
+          SECURECMS_TOKEN_FILE="$RUNNER_TEMP/securecms-token" SECURECMS_CHANGE="" \
+            SECURECMS_REVISION_FILE="$RUNNER_TEMP/revision" SITE_OUT=out $SITE_BUILD
+          rev=$(cat "$RUNNER_TEMP/revision")
+          jq -n --arg sha "$SOURCE_SHA" --argjson rev "$rev" \
+            '{source_sha: $sha, content_revision: $rev}' > out/securecms-build.json
+          rm -f "$RUNNER_TEMP/securecms-token"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: securecms-site
-          path: dist/
+          path: out
           retention-days: 7
+          if-no-files-found: error
